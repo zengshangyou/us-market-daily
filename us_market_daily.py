@@ -227,7 +227,6 @@ def main():
 
         lines.append(
             f"**{item['name']}**\n"
-            f"> 交易日期：{item['date']}\n"
             f"> 收盘：{item['close']:,.2f}\n"
             f"> 涨跌：{item['change']:+,.2f} "
             f"({item['pct']:+.2f}%)"
@@ -301,14 +300,6 @@ def main():
 
     lines.append("")
 
-    # 数据质量
-    lines.append("## 四、数据质量")
-
-    if failed:
-        lines.append("指数获取失败：" + "、".join(failed))
-    else:
-        lines.append("七个美国指数全部获取成功。")
-
     dates = set(x["date"] for x in results)
 
     if len(dates) > 1:
@@ -317,10 +308,6 @@ def main():
         )
 
     lines.append("")
-    lines.append("> 数据来源：Yahoo Finance")
-    lines.append("> 期货报价可能存在延迟，仅供研究参考。")
-    lines.append("> 数据仅供研究参考，不构成投资建议。")
-
     report = "\n".join(lines)
 
     # 保存日报
