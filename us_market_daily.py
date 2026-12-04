@@ -291,10 +291,6 @@ def main():
                 f"{nq['quote_age_minutes']} 分钟"
             )
 
-        lines.append(
-            "> 涨跌幅基准：最近一个已完成日线的收盘价"
-        )
-
     else:
         lines.append("纳指期货行情获取失败，请留意数据源。")
 
