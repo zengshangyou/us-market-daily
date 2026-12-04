@@ -1,6 +1,8 @@
-
 import os
+import sys
 import time
+import unicodedata
+
 import requests
 import yfinance as yf
 import pandas as pd
@@ -13,22 +15,94 @@ from zoneinfo import ZoneInfo
 # 配置
 # ============================================================
 
+# code: (完整名称, 表格简写)
 INDEXES = {
-    "^IXIC": "纳斯达克综合指数",
-    "^NDX": "纳斯达克100",
-    "^GSPC": "标普500",
-    "^DJI": "道琼斯工业指数",
-    "^SOX": "费城半导体指数",
-    "^RUT": "罗素2000",
-    "^VIX": "VIX恐慌指数"
+    "^IXIC": ("纳斯达克综合指数", "纳指综合"),
+    "^NDX": ("纳斯达克100", "纳指100"),
+    "^GSPC": ("标普500", "标普500"),
+    "^DJI": ("道琼斯工业指数", "道指"),
+    "^SOX": ("费城半导体指数", "费半"),
+    "^RUT": ("罗素2000", "罗素2000"),
+    "^VIX": ("VIX恐慌指数", "VIX"),
 }
 
-NQ_FUTURES = "NQ=F"
+# 需要展示的期货品种（想加布伦特原油就加 "BZ=F": ("布伦特原油期货", "布伦特")）
+FUTURES = {
+    "NQ=F": ("纳斯达克100期货", "纳指100期货"),
+    "GC=F": ("COMEX黄金期货", "黄金"),
+    "CL=F": ("WTI原油期货", "WTI原油"),
+}
 
 WEBHOOK = os.environ.get("WEWORK_WEBHOOK")
 
+DRY_RUN = ("--dry-run" in sys.argv) or os.environ.get("DRY_RUN") == "1"
+
 BJ_TZ = ZoneInfo("Asia/Shanghai")
 UTC_TZ = ZoneInfo("UTC")
+
+
+# ============================================================
+# 文本表格工具（按东亚字符宽度对齐）
+# ============================================================
+
+def disp_width(text):
+    width = 0
+    for ch in str(text):
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def pad(text, width, align="left"):
+    text = str(text)
+    space = max(0, width - disp_width(text))
+
+    if align == "right":
+        return " " * space + text
+
+    if align == "center":
+        left = space // 2
+        return " " * left + text + " " * (space - left)
+
+    return text + " " * space
+
+
+def render_rows(rows, aligns=None, gap=2):
+    """输出按显示宽度对齐的纯文本列。
+    不带表头、不带分隔线，纯粹为了省行数和字数。"""
+
+    if not rows:
+        return []
+
+    aligns = aligns or ["left"] * len(rows[0])
+
+    widths = [
+        max(disp_width(row[i]) for row in rows)
+        for i in range(len(rows[0]))
+    ]
+
+    lines = []
+
+    for row in rows:
+        parts = [
+            pad(row[i], widths[i], aligns[i])
+            for i in range(len(row))
+        ]
+        lines.append((" " * gap).join(parts).rstrip())
+
+    return lines
+
+
+def fmt_price(value):
+    if value is None:
+        return "-"
+    return f"{value:,.2f}"
+
+
+def fmt_pct(value):
+    if value is None:
+        return "-"
+    return f"{value:+.2f}%"
+
 
 # ============================================================
 # 获取最近一个已完成的美国交易日
@@ -64,7 +138,7 @@ def get_target_trading_date():
 # 获取美国指数指定交易日收盘行情
 # ============================================================
 
-def get_market_data(code, name, target_date):
+def get_market_data(code, name, short_name, target_date):
     for attempt in range(3):
         try:
             start_date = target_date - timedelta(days=10)
@@ -111,6 +185,7 @@ def get_market_data(code, name, target_date):
 
             return {
                 "name": name,
+                "short": short_name,
                 "date": actual_date.strftime("%Y-%m-%d"),
                 "close": close,
                 "change": close - prev_close,
@@ -125,14 +200,15 @@ def get_market_data(code, name, target_date):
 
     return None
 
+
 # ============================================================
-# 获取纳指100期货最新行情
+# 获取期货最新行情（5分钟级）
 # ============================================================
 
-def get_nq_futures(target_date):
+def get_futures(code, name, short_name, target_date):
     for attempt in range(3):
         try:
-            ticker = yf.Ticker(NQ_FUTURES)
+            ticker = yf.Ticker(code)
 
             # 获取最近5天的5分钟行情
             df = ticker.history(
@@ -195,20 +271,20 @@ def get_nq_futures(target_date):
                     reference.index[-1].date().strftime("%Y-%m-%d")
                 )
 
+            pct = None
+            high_pct = None
+            low_pct = None
+
             if (
                 reference_close is not None
                 and reference_close != 0
             ):
+                # 最新价相对参考收盘价
+                pct = (latest_price / reference_close - 1) * 100
 
-                change = latest_price - reference_close
-
-                pct = (
-                    latest_price / reference_close - 1
-                ) * 100
-
-            else:
-                change = None
-                pct = None
+                # 24小时最高/最低，同样相对参考收盘价
+                high_pct = (high_price / reference_close - 1) * 100
+                low_pct = (low_price / reference_close - 1) * 100
 
             # 报价距离当前时间
             now_utc = datetime.now(UTC_TZ)
@@ -228,21 +304,27 @@ def get_nq_futures(target_date):
             )
 
             return {
+                "code": code,
+                "name": name,
+                "short": short_name,
                 "price": latest_price,
-                "change": change,
                 "pct": pct,
                 "high": high_price,
                 "low": low_price,
+                "high_pct": high_pct,
+                "low_pct": low_pct,
                 "quote_time": quote_time_bj.strftime(
                     "%Y-%m-%d %H:%M"
                 ),
+                "quote_clock": quote_time_bj.strftime("%H:%M"),
+                "quote_date": quote_time_bj.strftime("%Y-%m-%d"),
                 "quote_age_minutes": quote_age_minutes,
                 "reference_date": reference_date
             }
 
         except Exception as e:
             print(
-                f"纳指期货第{attempt + 1}次获取失败：{e}"
+                f"{name} 第{attempt + 1}次获取失败：{e}"
             )
 
             time.sleep(3)
@@ -311,7 +393,7 @@ def get_vix_risk(vix):
 
 def get_market_risk_analysis(vix, ndx, nq):
     if not vix or not ndx or not nq:
-        return (
+        return "", (
             "行情数据不完整，"
             "暂时无法进行综合风险分析。"
         )
@@ -321,7 +403,7 @@ def get_market_risk_analysis(vix, ndx, nq):
     nq_pct = nq["pct"]
 
     if nq_pct is None:
-        return (
+        return "", (
             "纳指期货缺少有效参考收盘价，"
             "暂时无法进行三项联动分析。"
         )
@@ -397,7 +479,7 @@ def get_market_risk_analysis(vix, ndx, nq):
             "建议继续观察。"
         )
 
-    return vix_trend + "\n" + conclusion
+    return vix_trend, conclusion
 
 
 # ============================================================
@@ -451,14 +533,15 @@ def main():
 
     print(f"指数目标交易日：{target_date}")
 
-    # 获取七个美国指数
+    # 获取美国指数
     results = []
     failed = []
 
-    for code, name in INDEXES.items():
+    for code, (name, short_name) in INDEXES.items():
         data = get_market_data(
             code,
             name,
+            short_name,
             target_date
         )
 
@@ -472,11 +555,24 @@ def main():
     if not results:
         raise RuntimeError("全部美国指数获取失败")
 
-    # 获取纳指期货最新行情
-    nq = get_nq_futures(target_date)
+    # 获取期货行情
+    futures_list = []
+    futures_failed = []
 
-    if nq:
-        print("纳指期货行情：", nq)
+    for code, (name, short_name) in FUTURES.items():
+        data = get_futures(
+            code,
+            name,
+            short_name,
+            target_date
+        )
+
+        if data:
+            futures_list.append(data)
+            print(name, data)
+
+        else:
+            futures_failed.append(name)
 
     # 建立指数查询表
     lookup = {
@@ -487,151 +583,149 @@ def main():
     tech = lookup.get("纳斯达克综合指数")
     ndx = lookup.get("纳斯达克100")
     sp = lookup.get("标普500")
-    sox = lookup.get("费城半导体指数")
     vix = lookup.get("VIX恐慌指数")
 
-    # 开始生成日报
+    nq = next(
+        (item for item in futures_list if item["code"] == "NQ=F"),
+        None
+    )
+
+    # ---------------- 开始生成日报 ----------------
     lines = [
         "# 美股隔夜行情日报",
-        f"> 报告时间：{now.strftime('%Y-%m-%d %H:%M')}",
-        f"> 指数交易日期：{target_date}",
-        "",
-        "## 一、美国主要指数",
+        f"> {target_date} 收盘 ｜ 报告 {now.strftime('%m-%d %H:%M')}",
         ""
     ]
 
-    for item in results:
-        lines.append(
-            f"**{item['name']}**\n"
-            f"> 收盘：{item['close']:,.2f}\n"
-            f"> 涨跌：{item['change']:+,.2f} "
-            f"({item['pct']:+.2f}%)"
-        )
-
-        lines.append("")
-
-    # 市场概况
-    lines.append("## 二、市场概况")
+    # 一、美国指数
+    lines.append("## 一、指数")
     lines.append("")
+
+    index_rows = [
+        [
+            item["short"],
+            fmt_price(item["close"]),
+            fmt_pct(item["pct"])
+        ]
+        for item in results
+    ]
+
+    lines += render_rows(
+        index_rows,
+        ["left", "right", "right"]
+    )
+
+    if failed:
+        lines.append(f"（缺失：{'、'.join(failed)}）")
+
+    lines.append("")
+
+    # 二、风险（两行说完）
+    lines.append("## 二、风险")
 
     if tech and sp:
         if tech["pct"] > 0 and sp["pct"] > 0:
-            lines.append("美国科技股及大盘均上涨。")
+            trend_text = "科技与大盘同涨"
         elif tech["pct"] < 0 and sp["pct"] < 0:
-            lines.append("美国科技股及大盘均下跌。")
+            trend_text = "科技与大盘同跌"
         else:
-            lines.append("美国科技股与大盘走势分化。")
+            trend_text = "科技与大盘分化"
+    else:
+        trend_text = "科技/大盘缺失"
 
-    if sox:
-        lines.append(
-            f"费城半导体指数涨跌幅："
-            f"{sox['pct']:+.2f}%"
-        )
-
-    if vix:
-        lines.append(
-            f"VIX收盘：{vix['close']:.2f}，"
-            f"涨跌幅：{vix['pct']:+.2f}%"
-        )
-
-    lines.append("")
-
-    # VIX风险监测
-    lines.append("## 三、美股风险监测")
-    lines.append("")
+    risk_parts = [trend_text]
+    alert = False
 
     if vix:
         risk = get_vix_risk(vix)
-
-        lines.append(
-            f"**VIX风险等级：{risk['level']}**"
+        alert = risk["alert"]
+        risk_parts.append(f"**{risk['level']}**")
+        risk_parts.append(
+            f"VIX {vix['close']:.2f}（{fmt_pct(vix['pct'])}）"
         )
 
-        lines.append(
-            f"> VIX收盘：{vix['close']:.2f}"
-        )
+    lines.append(" ｜ ".join(risk_parts))
 
-        lines.append(
-            f"> VIX单日变化：{vix['pct']:+.2f}%"
-        )
-
-        lines.append(
-            f"> 风险判断：{risk['description']}"
-        )
-
-        if risk["alert"]:
-
-            lines.append(
-                "> ⚠️ 风险预警：建议重点关注市场波动。"
-            )
-
-    else:
-
-        lines.append("VIX数据缺失，无法判断市场风险等级。")
-
-    lines.append("")
-
-    lines.append("**VIX与纳指期货综合判断**")
-
-    analysis = get_market_risk_analysis(
+    _, conclusion = get_market_risk_analysis(
         vix,
         ndx,
         nq
     )
 
-    lines.append(analysis)
+    lines.append(("⚠️ " if alert else "") + conclusion)
     lines.append("")
 
-    # 纳指期货行情
-    lines.append("## 四、纳斯达克100期货")
-    lines.append("")
+    # 三、期货
+    lines.append("## 三、期货")
 
-    if nq:
+    if futures_list:
 
-        lines.append(
-            f"**E-mini Nasdaq-100（NQ=F）**\n"
-            f"> 最新报价：{nq['price']:,.2f}\n"
-            f"> 近24小时最高：{nq['high']:,.2f}\n"
-            f"> 近24小时最低：{nq['low']:,.2f}\n"
-            f"> 报价时间：北京时间 {nq['quote_time']}\n"
-            f"> 距当前时间：约 {nq['quote_age_minutes']} 分钟"
+        futures_rows = [
+            [
+                item["short"],
+                fmt_price(item["price"]),
+                fmt_pct(item["pct"]),
+                f"{fmt_pct(item['high_pct'])} / {fmt_pct(item['low_pct'])}"
+            ]
+            for item in futures_list
+        ]
+
+        lines += render_rows(
+            futures_rows,
+            ["left", "right", "right", "right"]
         )
 
-        if nq["change"] is not None:
+        # 报价时间：一致就合并，不一致按品种列
+        clocks = {item["quote_clock"] for item in futures_list}
 
-            lines.append(
-                f"> 相对参考收盘价："
-                f"{nq['change']:+,.2f} 点 "
-                f"({nq['pct']:+.2f}%)"
-            )
-
-            if nq["reference_date"]:
-
-                lines.append(
-                    f"> 参考行情日期：{nq['reference_date']}"
-                )
-
+        if len(clocks) == 1:
+            clock_text = next(iter(clocks))
         else:
-            lines.append(
-                "> 暂时无法计算期货涨跌幅。"
+            clock_text = " / ".join(
+                f"{item['short']} {item['quote_clock']}"
+                for item in futures_list
             )
 
-        if nq["quote_age_minutes"] > 15:
+        max_age = max(
+            item["quote_age_minutes"] for item in futures_list
+        )
 
-            lines.append(
-                "> ⚠️ 报价可能滞后，请谨慎参考。"
-            )
+        quote_dates = {
+            item["quote_date"] for item in futures_list
+            if item["quote_date"]
+        }
+
+        if len(quote_dates) == 1:
+            quote_date = next(iter(quote_dates))
+            if quote_date != now.strftime("%Y-%m-%d"):
+                clock_text = f"{quote_date} {clock_text}"
+
+        note = (
+            f"涨幅均相对昨收 ｜ 末列=24H高/低 "
+            f"｜ 报价 {clock_text}（{max_age}分钟前）"
+        )
+
+        reference_dates = {
+            item["reference_date"] for item in futures_list
+            if item["reference_date"]
+        }
+
+        if reference_dates and reference_dates != {str(target_date)}:
+            note += f" ｜ 参考 {'、'.join(sorted(reference_dates))}"
+
+        lines.append("> " + note)
+
+        if max_age > 15:
+            lines.append("> ⚠️ 报价可能滞后")
+
+        if futures_failed:
+            lines.append(f"> 缺失：{'、'.join(futures_failed)}")
 
     else:
 
-        lines.append("纳指期货行情获取失败。")
+        lines.append("期货行情获取失败")
 
     lines.append("")
-
-    dates = set(
-        item["date"]
-        for item in results
-    )
 
     report = "\n".join(lines)
 
@@ -651,6 +745,10 @@ def main():
         f.write(report)
 
     print(report)
+
+    if DRY_RUN:
+        print("dry-run 模式，跳过企业微信推送")
+        return
 
     # 推送企业微信
     send_wechat(report)
