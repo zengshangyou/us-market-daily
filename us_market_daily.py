@@ -66,26 +66,37 @@ def pad(text, width, align="left"):
     return text + " " * space
 
 
-def render_rows(rows, aligns=None, gap=2):
+def render_rows(rows, aligns=None, gap=2, header=None):
     """输出按显示宽度对齐的纯文本列。
-    不带表头、不带分隔线，纯粹为了省行数和字数。"""
+    不给 header 就没有表头，纯粹为了省行数和字数。"""
 
     if not rows:
         return []
 
     aligns = aligns or ["left"] * len(rows[0])
+    column_count = len(rows[0])
+
+    all_rows = ([header] if header else []) + rows
 
     widths = [
-        max(disp_width(row[i]) for row in rows)
-        for i in range(len(rows[0]))
+        max(disp_width(row[i]) for row in all_rows)
+        for i in range(column_count)
     ]
 
     lines = []
 
+    if header:
+        lines.append(
+            (" " * gap).join(
+                pad(header[i], widths[i], "left")
+                for i in range(column_count)
+            ).rstrip()
+        )
+
     for row in rows:
         parts = [
             pad(row[i], widths[i], aligns[i])
-            for i in range(len(row))
+            for i in range(column_count)
         ]
         lines.append((" " * gap).join(parts).rstrip())
 
@@ -672,7 +683,8 @@ def main():
 
         lines += render_rows(
             futures_rows,
-            ["left", "right", "right", "right"]
+            ["left", "right", "right", "right"],
+            header=["品种", "最新", "较昨收", "24H高/低"]
         )
 
         # 报价时间：一致就合并，不一致按品种列
@@ -700,23 +712,20 @@ def main():
             if quote_date != now.strftime("%Y-%m-%d"):
                 clock_text = f"{quote_date} {clock_text}"
 
-        note = (
-            f"涨幅均相对昨收 ｜ 末列=24H高/低 "
-            f"｜ 报价 {clock_text}（{max_age}分钟前）"
-        )
-
         reference_dates = {
             item["reference_date"] for item in futures_list
             if item["reference_date"]
         }
 
         if reference_dates and reference_dates != {str(target_date)}:
-            note += f" ｜ 参考 {'、'.join(sorted(reference_dates))}"
-
-        lines.append("> " + note)
+            lines.append(
+                f"> 参考收盘 {'、'.join(sorted(reference_dates))}"
+            )
 
         if max_age > 15:
-            lines.append("> ⚠️ 报价可能滞后")
+            lines.append(
+                f"> ⚠️ 报价 {clock_text}，已滞后 {max_age} 分钟"
+            )
 
         if futures_failed:
             lines.append(f"> 缺失：{'、'.join(futures_failed)}")
