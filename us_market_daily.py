@@ -1,9 +1,9 @@
-
 import os
 import time
 import requests
 import yfinance as yf
 import pandas as pd
+import pandas_market_calendars as mcal
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -26,12 +26,54 @@ NQ_FUTURES = "NQ=F"
 WEBHOOK = os.environ.get("WEWORK_WEBHOOK")
 
 
-def get_market_data(code, name):
+def get_target_trading_date():
+    """
+    找到当前北京时间对应的最近一个已完成的纳斯达克交易日。
+
+    例如：
+    北京周一早上 -> 上周五
+    北京周二早上 -> 美国周一
+    """
+
+    now_utc = datetime.now(ZoneInfo("UTC"))
+    us_now = now_utc.astimezone(ZoneInfo("America/New_York"))
+    us_date = us_now.date()
+
+    calendar = mcal.get_calendar("NASDAQ")
+
+    schedule = calendar.schedule(
+        start_date=us_date - timedelta(days=10),
+        end_date=us_date
+    )
+
+    if schedule.empty:
+        return None
+
+    # 只选已经收盘的交易日
+    completed = schedule[
+        schedule["market_close"] < pd.Timestamp.now(tz="UTC")
+    ]
+
+    if completed.empty:
+        return None
+
+    return completed.index[-1].date()
+
+
+def get_market_data(code, name, target_date):
+    """
+    获取指定交易日的指数收盘价及相对前一交易日的涨跌幅。
+    不允许悄悄使用其他日期的数据。
+    """
 
     for attempt in range(3):
         try:
+            start_date = target_date - timedelta(days=10)
+            end_date = target_date + timedelta(days=1)
+
             df = yf.Ticker(code).history(
-                period="10d",
+                start=start_date.isoformat(),
+                end=end_date.isoformat(),
                 interval="1d",
                 auto_adjust=False
             )
@@ -41,20 +83,32 @@ def get_market_data(code, name):
 
             df = df.dropna(subset=["Close"])
 
-            if len(df) < 2:
-                raise ValueError("历史数据不足")
+            # 只保留目标日期及之前的数据
+            df = df[df.index.date <= target_date]
+
+            if df.empty:
+                raise ValueError("没有目标交易日行情")
 
             latest = df.iloc[-1]
+            actual_date = df.index[-1].date()
+
+            # 必须与目标交易日一致，避免误取旧数据
+            if actual_date != target_date:
+                raise ValueError(
+                    f"目标日期为 {target_date}，实际最新数据为 {actual_date}"
+                )
+
+            if len(df) < 2:
+                raise ValueError("缺少前一交易日收盘价")
+
             previous = df.iloc[-2]
 
             close = float(latest["Close"])
             prev_close = float(previous["Close"])
 
-            trade_date = df.index[-1].strftime("%Y-%m-%d")
-
             return {
                 "name": name,
-                "date": trade_date,
+                "date": actual_date.strftime("%Y-%m-%d"),
                 "close": close,
                 "change": close - prev_close,
                 "pct": (close / prev_close - 1) * 100
@@ -68,14 +122,15 @@ def get_market_data(code, name):
 
 
 def get_nq_futures():
-
-    """获取纳斯达克100期货最新可用的5分钟行情"""
+    """
+    获取纳指100期货最新可用的5分钟行情。
+    期货报价独立于指数交易日，取当前最新报价。
+    """
 
     for attempt in range(3):
         try:
             ticker = yf.Ticker(NQ_FUTURES)
 
-            # 获取最近两天5分钟行情，包含盘前盘后
             df = ticker.history(
                 period="2d",
                 interval="5m",
@@ -102,14 +157,14 @@ def get_nq_futures():
 
             quote_time_bj = quote_time.tz_convert("Asia/Shanghai")
 
-            # 取最近24小时的行情计算区间高低
+            # 最近24小时行情区间高低点
             cutoff = df.index[-1] - pd.Timedelta(hours=24)
             recent = df[df.index >= cutoff]
 
             high_price = float(recent["High"].max())
             low_price = float(recent["Low"].min())
 
-            # 获取日线数据，作为前一交易日收盘参考
+            # 获取最近日线，寻找最近一个已完成美股交易日的收盘参考价
             daily = ticker.history(
                 period="10d",
                 interval="1d",
@@ -118,16 +173,27 @@ def get_nq_futures():
 
             daily = daily.dropna(subset=["Close"])
 
-            if len(daily) < 2:
-                raise ValueError("期货日线历史数据不足")
+            # 北京09:10对应的最近已完成美股交易日
+            target_date = get_target_trading_date()
 
-            # 最近一个已完成日线之前的收盘价作为比较基准
-            previous_close = float(daily["Close"].iloc[-2])
+            reference_close = None
 
-            change = latest_price - previous_close
-            pct = (latest_price / previous_close - 1) * 100
+            if target_date and not daily.empty:
+                reference = daily[daily.index.date <= target_date]
 
-            # 判断报价是否过旧
+                if not reference.empty:
+                    reference_close = float(
+                        reference.iloc[-1]["Close"]
+                    )
+
+            if reference_close is not None and reference_close != 0:
+                change = latest_price - reference_close
+                pct = (latest_price / reference_close - 1) * 100
+            else:
+                change = None
+                pct = None
+
+            # 计算报价距离当前时间有多少分钟
             now_utc = datetime.now(ZoneInfo("UTC"))
             quote_time_utc = quote_time.to_pydatetime()
 
@@ -137,6 +203,9 @@ def get_nq_futures():
                 )
 
             quote_age = now_utc - quote_time_utc
+            quote_age_minutes = max(
+                0, int(quote_age.total_seconds() / 60)
+            )
 
             return {
                 "price": latest_price,
@@ -147,9 +216,7 @@ def get_nq_futures():
                 "quote_time": quote_time_bj.strftime(
                     "%Y-%m-%d %H:%M"
                 ),
-                "quote_age_minutes": int(
-                    quote_age.total_seconds() / 60
-                )
+                "quote_age_minutes": quote_age_minutes
             }
 
         except Exception as e:
@@ -187,15 +254,29 @@ def send_wechat(content):
 
 def main():
 
-    print("开始获取美国市场行情")
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+
+    # 周末不推送
+    if now.weekday() in (5, 6):
+        print("北京时间周末，不执行日报。")
+        return
+
+    target_date = get_target_trading_date()
+
+    if target_date is None:
+        print("没有找到最近已完成的美国交易日。")
+        return
+
+    print(f"本次指数目标交易日：{target_date}")
+
+    print("开始获取美国市场指数")
 
     results = []
     failed = []
 
-    # 获取七个美国指数
     for code, name in INDEXES.items():
 
-        data = get_market_data(code, name)
+        data = get_market_data(code, name, target_date)
 
         if data:
             results.append(data)
@@ -206,32 +287,30 @@ def main():
     if not results:
         raise RuntimeError("全部指数获取失败")
 
-    # 获取纳指期货
+    # 纳指期货独立获取最新报价
+    print("开始获取纳指期货最新行情")
     nq = get_nq_futures()
 
     if nq:
         print("纳指期货行情：", nq)
 
-    # 报告时间
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
-
+    # 生成日报
     lines = [
         "# 美股隔夜行情日报",
         f"> 报告时间：{now.strftime('%Y-%m-%d %H:%M')}",
+        f"> 指数交易日期：{target_date}",
         "",
         "## 一、美国主要指数",
         ""
     ]
 
     for item in results:
-
         lines.append(
             f"**{item['name']}**\n"
             f"> 收盘：{item['close']:,.2f}\n"
             f"> 涨跌：{item['change']:+,.2f} "
             f"({item['pct']:+.2f}%)"
         )
-
         lines.append("")
 
     # 市场概况
@@ -246,13 +325,10 @@ def main():
     vix = lookup.get("VIX恐慌指数")
 
     if tech and sp:
-
         if tech["pct"] > 0 and sp["pct"] > 0:
             lines.append("美国科技股及大盘均上涨。")
-
         elif tech["pct"] < 0 and sp["pct"] < 0:
             lines.append("美国科技股及大盘均下跌。")
-
         else:
             lines.append("美国科技股与大盘走势分化。")
 
@@ -274,36 +350,32 @@ def main():
     lines.append("")
 
     if nq:
-
         lines.append(
             f"**E-mini Nasdaq-100（NQ=F）**\n"
             f"> 最新报价：{nq['price']:,.2f}\n"
-            f"> 涨跌：{nq['change']:+,.2f} 点 "
-            f"({nq['pct']:+.2f}%)\n"
             f"> 近24小时最高：{nq['high']:,.2f}\n"
             f"> 近24小时最低：{nq['low']:,.2f}\n"
-            f"> 报价时间：北京时间 {nq['quote_time']}"
+            f"> 报价时间：北京时间 {nq['quote_time']}\n"
+            f"> 距当前时间：约 {nq['quote_age_minutes']} 分钟"
         )
+
+        if nq["change"] is not None:
+            lines.append(
+                f"> 相对最近美股收盘参考价："
+                f"{nq['change']:+,.2f} 点 "
+                f"({nq['pct']:+.2f}%)"
+            )
+        else:
+            lines.append("> 暂时无法计算期货涨跌幅。")
 
         if nq["quote_age_minutes"] > 15:
-            lines.append(
-                f"> ⚠️ 报价可能滞后，距最后一根行情约 "
-                f"{nq['quote_age_minutes']} 分钟"
-            )
+            lines.append("> ⚠️ 期货报价可能滞后，请谨慎参考。")
 
     else:
-        lines.append("纳指期货行情获取失败，请留意数据源。")
+        lines.append("纳指期货行情获取失败。")
 
     lines.append("")
 
-    dates = set(x["date"] for x in results)
-
-    if len(dates) > 1:
-        lines.append(
-            "⚠️ 各指数最新交易日期不一致，请留意数据延迟。"
-        )
-
-    lines.append("")
     report = "\n".join(lines)
 
     # 保存日报
