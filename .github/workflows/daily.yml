@@ -2,10 +2,6 @@
 name: US Market Daily Report
 
 on:
-  schedule:
-    - cron: '45 9 * * *'
-      timezone: 'Asia/Shanghai'
-
   workflow_dispatch:
 
 permissions:
