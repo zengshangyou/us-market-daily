@@ -24,6 +24,8 @@ INDEXES = {
     "^SOX": ("费城半导体指数", "费半"),
     "^RUT": ("罗素2000", "罗素2000"),
     "^VIX": ("VIX恐慌指数", "VIX"),
+    "CL=F": ("WTI原油期货", "原油"),
+    "GC=F": ("COMEX黄金期货", "黄金"),
 }
 
 # 需要展示的期货品种（想加布伦特原油就加 "BZ=F": ("布伦特原油期货", "布伦特")）
@@ -494,6 +496,65 @@ def get_market_risk_analysis(vix, ndx, nq):
 
 
 # ============================================================
+# 原油 + 黄金点评
+# ============================================================
+
+def get_commodity_comment(oil, gold):
+    """根据原油、黄金隔夜涨跌给出避险/通胀点评。
+
+    oil/gold 为指数表里的 dict（含 close、pct），可能为 None。
+    大幅异动阈值：单日涨跌幅超过 ±3%。
+    """
+    if not oil and not gold:
+        return ""
+
+    parts = []
+
+    # 组合点评（看方向，不看幅度）
+    if oil and gold:
+        if oil["pct"] > 0 and gold["pct"] > 0:
+            parts.append(
+                "原油与黄金同涨，避险+通胀/供给双重升温，"
+                "典型 Risk-off，风险压力显著。"
+            )
+        elif oil["pct"] > 0 and gold["pct"] < 0:
+            parts.append(
+                "原油涨、黄金跌，通胀/供给担忧主导，"
+                "黄金未受益，关注后续传导。"
+            )
+        elif oil["pct"] < 0 and gold["pct"] > 0:
+            parts.append(
+                "原油跌、黄金涨，纯避险情绪，"
+                "资金从风险资产转向黄金。"
+            )
+        else:
+            parts.append(
+                "原油与黄金同跌，风险偏好改善，避险退潮。"
+            )
+    elif gold:
+        trend = "上涨" if gold["pct"] > 0 else "下跌"
+        parts.append(f"黄金{trend}，避险情绪{'升温' if gold['pct'] > 0 else '缓和'}。")
+    elif oil:
+        trend = "上涨" if oil["pct"] > 0 else "下跌"
+        parts.append(f"原油{trend}，{'供给/通胀压力上升' if oil['pct'] > 0 else '需求担忧或风险资产联动走弱'}。")
+
+    # 大幅异动单独提示（±3%）
+    if gold and abs(gold["pct"]) >= 3:
+        parts.append(
+            f"黄金单日{'大涨' if gold['pct'] > 0 else '大跌'}"
+            f"{fmt_pct(gold['pct'])}，波动异常，需重点关注。"
+        )
+
+    if oil and abs(oil["pct"]) >= 3:
+        parts.append(
+            f"原油单日{'大涨' if oil['pct'] > 0 else '大跌'}"
+            f"{fmt_pct(oil['pct'])}，关注地缘/供需冲击。"
+        )
+
+    return " ".join(parts)
+
+
+# ============================================================
 # 企业微信推送
 # ============================================================
 
@@ -595,6 +656,8 @@ def main():
     ndx = lookup.get("纳斯达克100")
     sp = lookup.get("标普500")
     vix = lookup.get("VIX恐慌指数")
+    oil = lookup.get("WTI原油期货")
+    gold = lookup.get("COMEX黄金期货")
 
     nq = next(
         (item for item in futures_list if item["code"] == "NQ=F"),
@@ -665,6 +728,12 @@ def main():
 
     lines.append(("⚠️ " if alert else "") + conclusion)
     lines.append("")
+
+    commodity_comment = get_commodity_comment(oil, gold)
+
+    if commodity_comment:
+        lines.append(commodity_comment)
+        lines.append("")
 
     # 三、期货
     lines.append("## 三、期货")
